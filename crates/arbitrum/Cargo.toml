@@ -1,5 +1,5 @@
 [package]
-name = "arbitrum"
+name = "arbitrum-evm2"
 description = "evm2 execution type family for Arbitrum Nitro"
 version.workspace = true
 edition.workspace = true
