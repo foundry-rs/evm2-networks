@@ -147,6 +147,7 @@ pub fn execute_deposit(
             gas_price: U256::ZERO,
             gas_limit: tx.gas_limit,
             floor_gas,
+            intrinsic_gas_required: intrinsic,
             initial_state_gas: 0,
             result,
         },

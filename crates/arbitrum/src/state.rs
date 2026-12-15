@@ -15,6 +15,8 @@ pub mod root {
     pub const NETWORK_FEE_ACCOUNT: u64 = 3;
     /// Infrastructure fee account.
     pub const INFRA_FEE_ACCOUNT: u64 = 6;
+    /// Brotli compression level for poster pricing.
+    pub const BROTLI_COMPRESSION_LEVEL: u64 = 7;
     /// Whether tips are collected, from ArbOS 60.
     pub const COLLECT_TIPS: u64 = 11;
 }
@@ -53,6 +55,8 @@ pub mod l2_pricing {
     pub const SPEED_LIMIT_PER_SECOND: u64 = 0;
     /// Per-block gas limit (the transaction gas cap before ArbOS 50).
     pub const PER_BLOCK_GAS_LIMIT: u64 = 1;
+    /// State base fee, advanced by the start-block transaction.
+    pub const BASE_FEE_WEI: u64 = 2;
     /// Minimum L2 base fee.
     pub const MIN_BASE_FEE_WEI: u64 = 3;
     /// Legacy gas backlog.

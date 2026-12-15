@@ -1,12 +1,23 @@
 //! Arbitrum EVM factory.
 
 use crate::{
-    ArbBlockEnv, ArbEvm, ArbEvmExt, ArbEvmTypes, ArbOsVersion, arbitrum_precompiles,
-    arbitrum_tx_registry, arbitrum_version,
+    ARBOS_STATE_ADDRESS, ArbBlockEnv, ArbEvm, ArbEvmExt, ArbEvmTypes, ArbOsVersion,
+    arbitrum_precompiles, arbitrum_tx_registry, arbitrum_version,
+    state::{ArbOsStorage, l2_pricing, root},
 };
+use alloy_primitives::{B256, U256, keccak256};
 use evm2::{
-    Evm, ExecutionConfig, Precompiles, TxResult, Version, evm::DynDatabase, registry::TxRegistry,
+    DatabaseError, Evm, ExecutionConfig, Precompiles, TxResult, Version,
+    bytecode::Bytecode,
+    evm::{AccountInfo, DynDatabase},
+    interpreter::op,
+    precompiles::PrecompileId,
+    registry::TxRegistry,
 };
+
+// Nitro's arbosState.versionOffset and chainIdOffset.
+const VERSION_OFFSET: u64 = 0;
+const CHAIN_ID_OFFSET: u64 = 4;
 
 /// Factory for Arbitrum evm2 instances.
 ///
@@ -68,5 +79,217 @@ impl ArbEvmFactory {
             self.precompiles(spec),
             ArbEvmExt::default(),
         )
+    }
+
+    /// Applies the L1 hash history part of Nitro's `startBlock` before replaying transactions.
+    ///
+    /// Set the block environment's L1 number from the current header and pass its L2 parent hash
+    /// (zero at genesis). The header already includes the pre-ArbOS 8 increment. With no header
+    /// number, or if the number hasn't advanced, the stored history is left alone.
+    ///
+    /// Call between transactions. Writes go to the EVM's accepted overlay, not the backing DB.
+    pub fn prepare_l1_block_history(
+        &self,
+        evm: &mut ArbEvm<'_>,
+        parent_hash: B256,
+    ) -> Result<(), DatabaseError> {
+        let Some(current) = evm.block().ext.l1_block_number else { return Ok(()) };
+        let history = ArbOsStorage::BLOCKHASHES;
+        let stored = history.get(evm.state_mut(), 0)?.saturating_to::<u64>();
+        if current <= stored {
+            return Ok(());
+        }
+
+        let last = current - 1;
+        // RecordNewL1Block starts filling *after* the old cursor and only retains 256 hashes.
+        let first = (stored + 1).max(current.saturating_sub(256));
+        // Nitro upgrades after recording history. Prefer the parent state's version (root
+        // offset 0) over the configured version on an upgrade block.
+        let mut numbered = evm.config_spec_id().enables(ArbOsVersion::V8);
+        if first < last {
+            let version = ArbOsStorage::ROOT.get(evm.state_mut(), VERSION_OFFSET)?;
+            if !version.is_zero() {
+                numbered = version >= U256::from(u64::from(ArbOsVersion::V8));
+            }
+        }
+        let db = evm.state_mut().overlay_db_mut();
+        let mut set = |offset, value| {
+            db.insert_account_storage(&ARBOS_STATE_ADDRESS, &history.slot(offset), &value);
+        };
+        let mut input = [0; 40];
+        input[..32].copy_from_slice(parent_hash.as_slice());
+        for number in first..last {
+            if numbered {
+                input[32..].copy_from_slice(&number.to_le_bytes());
+            }
+            set(1 + number % 256, keccak256(input).into());
+        }
+        set(1 + last % 256, parent_hash.into());
+        set(0, U256::from(current));
+        Ok(())
+    }
+
+    /// Seeds the ArbOS execution state in the accepted overlay of an empty local chain.
+    ///
+    /// Call once before the first transaction, never when forking. A nonzero ArbOS version
+    /// indicates that the chain is already initialized and leaves all state untouched.
+    pub fn initialize_local_state(&self, evm: &mut ArbEvm<'_>) -> Result<(), DatabaseError> {
+        let root = ArbOsStorage::ROOT;
+        if !root.get(evm.state_mut(), VERSION_OFFSET)?.is_zero() {
+            return Ok(());
+        }
+
+        let spec = evm.config_spec_id();
+        let chain_id = evm.version().chain_id;
+        let basefee = evm.block().basefee;
+        let precompiles = evm.precompiles().precompile_ids();
+        let db = evm.state_mut().overlay_db_mut();
+        db.insert_account_info(&ARBOS_STATE_ADDRESS, AccountInfo::default().with_nonce(1));
+        let mut set = |space: ArbOsStorage, offset, value| {
+            db.insert_account_storage(&ARBOS_STATE_ADDRESS, &space.slot(offset), &value);
+        };
+        set(root, VERSION_OFFSET, U256::from(u64::from(spec)));
+        set(root, CHAIN_ID_OFFSET, U256::from(chain_id));
+        if spec.enables(ArbOsVersion::V20) {
+            set(root, root::BROTLI_COMPRESSION_LEVEL, U256::ONE);
+        }
+
+        // Nitro's l2pricing.InitialPerBlockGasLimitV0/V6 and InitialPerTxGasLimitV50.
+        let pricing = ArbOsStorage::L2_PRICING;
+        let block_limit = if spec.enables(ArbOsVersion::V6) { 32_000_000 } else { 20_000_000 };
+        set(pricing, l2_pricing::BASE_FEE_WEI, basefee);
+        set(pricing, l2_pricing::PER_BLOCK_GAS_LIMIT, U256::from(block_limit));
+        if spec.enables(ArbOsVersion::V50) {
+            set(pricing, l2_pricing::PER_TX_GAS_LIMIT, U256::from(32_000_000));
+        }
+
+        // Only ArbOS precompiles carry fake code for Solidity's contract existence check.
+        let sentinel = AccountInfo::default().with_code(Bytecode::new_raw([op::INVALID].into()));
+        for (address, id) in precompiles {
+            if matches!(id, PrecompileId::Custom(_)) {
+                db.insert_account_info(&address, sentinel.clone());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ARB_SYS_ADDRESS, ArbTxEnvelope};
+    use alloy_consensus::{TxLegacy, transaction::Recovered};
+    use alloy_primitives::{Address, TxKind, hex};
+    use evm2::{ethereum::TxEnvelope, evm::InMemoryDB, interpreter::InstrStop};
+
+    fn local_evm(spec: ArbOsVersion) -> ArbEvm<'static> {
+        let block = ArbBlockEnv {
+            gas_limit: U256::from(1_000_000),
+            basefee: U256::from(7),
+            ..Default::default()
+        };
+        let version = ArbEvmFactory.version(spec, 31337);
+        ArbEvmFactory.create_evm(spec, version, block, InMemoryDB::default())
+    }
+
+    #[test]
+    fn local_state_follows_nitro_genesis_upgrades() {
+        for (spec, compression, block_limit, tx_limit) in [
+            (ArbOsVersion::V5, 0, 20_000_000, 0),
+            (ArbOsVersion::V6, 0, 32_000_000, 0),
+            (ArbOsVersion::V20, 1, 32_000_000, 0),
+            (ArbOsVersion::V50, 1, 32_000_000, 32_000_000),
+        ] {
+            let mut evm = local_evm(spec);
+            assert!(evm.read_account_info(&ARBOS_STATE_ADDRESS).unwrap().is_none());
+            ArbEvmFactory.initialize_local_state(&mut evm).unwrap();
+            assert_eq!(evm.read_account_info(&ARBOS_STATE_ADDRESS).unwrap().unwrap().nonce, 1);
+            let state = evm.state_mut();
+            let root = ArbOsStorage::ROOT;
+            let pricing = ArbOsStorage::L2_PRICING;
+            assert_eq!(root.get(state, 0).unwrap(), U256::from(u64::from(spec)));
+            assert_eq!(root.get(state, 4).unwrap(), U256::from(31337));
+            assert_eq!(
+                root.get(state, root::BROTLI_COMPRESSION_LEVEL).unwrap(),
+                U256::from(compression)
+            );
+            assert_eq!(pricing.get(state, l2_pricing::BASE_FEE_WEI).unwrap(), U256::from(7));
+            assert_eq!(
+                pricing.get(state, l2_pricing::PER_BLOCK_GAS_LIMIT).unwrap(),
+                U256::from(block_limit)
+            );
+            assert_eq!(
+                pricing.get(state, l2_pricing::PER_TX_GAS_LIMIT).unwrap(),
+                U256::from(tx_limit)
+            );
+            assert_eq!(
+                state.code_untracked(&ARB_SYS_ADDRESS).unwrap().original_byte_slice(),
+                &[op::INVALID]
+            );
+            assert!(state.code_untracked(&Address::with_last_byte(1)).unwrap().is_empty());
+            let arb_wasm = state.code_untracked(&Address::with_last_byte(0x71)).unwrap();
+            assert_eq!(!arb_wasm.is_empty(), spec.enables(ArbOsVersion::V30));
+        }
+    }
+
+    #[test]
+    fn initialized_state_is_untouched() {
+        let mut evm = local_evm(ArbOsVersion::V50);
+        let db = evm.state_mut().overlay_db_mut();
+        db.insert_account_info(&ARBOS_STATE_ADDRESS, AccountInfo::default().with_nonce(3));
+        db.insert_account_storage(
+            &ARBOS_STATE_ADDRESS,
+            &ArbOsStorage::ROOT.slot(0),
+            &U256::from(40),
+        );
+        ArbEvmFactory.initialize_local_state(&mut evm).unwrap();
+        assert_eq!(evm.read_account_info(&ARBOS_STATE_ADDRESS).unwrap().unwrap().nonce, 3);
+        assert_eq!(ArbOsStorage::ROOT.get(evm.state_mut(), 0).unwrap(), U256::from(40));
+        assert!(evm.read_account_info(&ARB_SYS_ADDRESS).unwrap().is_none());
+    }
+
+    #[test]
+    fn delegation_to_arb_sys_skips_the_sentinel_from_dia() {
+        let sender = Address::repeat_byte(0xaa);
+        let authority = Address::with_last_byte(0x80);
+        let wrapper = Address::repeat_byte(0xbb);
+        for (spec, succeeds) in
+            [(ArbOsVersion::V40, false), (ArbOsVersion::V50, true), (ArbOsVersion::V60, true)]
+        {
+            let mut evm = local_evm(spec);
+            ArbEvmFactory.initialize_local_state(&mut evm).unwrap();
+            let db = evm.state_mut().overlay_db_mut();
+            db.insert_account_info(
+                &sender,
+                AccountInfo::default().with_balance(U256::from(10_000_000)),
+            );
+            db.insert_account_info(
+                &authority,
+                AccountInfo::default().with_code(Bytecode::new_eip7702(ARB_SYS_ADDRESS)),
+            );
+            // CALL the authority at 0x80 and return its success bit as a word.
+            let code = Bytecode::new_raw(hex!("5f5f5f5f5f60805af15f5260205ff3").into());
+            db.insert_account_info(&wrapper, AccountInfo::default().with_code(code));
+            for (nonce, target) in [(0, authority), (1, wrapper)] {
+                let tx = TxEnvelope::Legacy(TxLegacy {
+                    nonce,
+                    gas_limit: 100_000,
+                    gas_price: 7,
+                    to: TxKind::Call(target),
+                    ..Default::default()
+                });
+                let tx = Recovered::new_unchecked(ArbTxEnvelope::from(tx), sender);
+                let result = evm.transact(&tx).unwrap().commit();
+                if target == wrapper {
+                    assert!(result.status);
+                    assert_eq!(result.output.as_ref(), U256::from(succeeds).to_be_bytes::<32>());
+                } else if succeeds {
+                    assert!(result.status);
+                    assert!(result.output.is_empty());
+                } else {
+                    assert_eq!(result.stop, InstrStop::InvalidFEOpcode);
+                }
+            }
+        }
     }
 }
