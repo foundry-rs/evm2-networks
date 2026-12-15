@@ -347,6 +347,7 @@ fn regolith_deposit_mints_without_fees() {
     let result = transact(&mut evm, &tx).unwrap();
     assert!(result.status);
     assert_eq!(result.tx_gas_used(), 21_000);
+    assert_eq!(result.intrinsic_gas_required, 21_000);
     assert_eq!(balance(&mut evm, CALLER), U256::from(1_006));
     assert_eq!(balance(&mut evm, TARGET), U256::from(4));
     assert_eq!(nonce(&mut evm, CALLER), 1);

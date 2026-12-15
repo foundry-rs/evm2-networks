@@ -60,7 +60,10 @@ struct Run {
     chain_id: u64,
     coinbase: Address,
     tx: TxEnvelope,
+    eth_call: bool,
+    estimate: bool,
     poster_gas: u64,
+    encoded: Vec<u8>,
     code: Vec<u8>,
     storage: Vec<(U256, U256)>,
     /// ArbOS state slots and values.
@@ -75,7 +78,10 @@ impl Run {
             chain_id: ARBITRUM_ONE_CHAIN_ID,
             coinbase: BATCH_POSTER_ADDRESS,
             tx: legacy(BASEFEE as u128, 1_000_000, TxKind::Call(CONTRACT), Vec::new()),
+            eth_call: false,
+            estimate: false,
             poster_gas: 0,
+            encoded: Vec::new(),
             code: Vec::new(),
             storage: Vec::new(),
             arbos: vec![
@@ -136,12 +142,20 @@ impl Run {
             basefee: U256::from(BASEFEE),
             gas_limit: U256::from(1u64 << 50),
             prevrandao: U256::from(1),
-            ext: ArbBlockEnvExt { l1_block_number: self.l1_block_number },
+            ext: ArbBlockEnvExt { l1_block_number: self.l1_block_number, parent_hash: None },
             ..Default::default()
         };
         let version = factory.version(self.spec, self.chain_id);
         let mut evm = factory.create_evm(self.spec, version, block, db);
-        let tx = ArbTxEnvelope { tx: self.tx.clone(), poster_gas: self.poster_gas };
+        let mut tx = ArbTxEnvelope {
+            eth_call: self.eth_call,
+            encoded: self.encoded.clone().into(),
+            poster_gas: (self.poster_gas != 0).then_some(self.poster_gas),
+            ..self.tx.clone().into()
+        };
+        if self.estimate {
+            tx.set_estimate();
+        }
         let result = evm.transact(&Recovered::new_unchecked(tx, CALLER)).map(|tx| tx.commit());
         let balances = watch
             .iter()
@@ -155,6 +169,102 @@ impl Run {
             .collect();
         (result, balances, values)
     }
+}
+
+#[test]
+fn state_price_refund_only_on_arbos_60() {
+    for (spec, refund) in
+        [(ArbOsVersion::V59, 0), (ArbOsVersion::V60, 42_000), (ArbOsVersion::V61, 0)]
+    {
+        let mut run = Run::new(spec);
+        run.arbos.push((ArbOsStorage::L2_PRICING.slot(l2_pricing::BASE_FEE_WEI), U256::from(8)));
+        let (result, balances, _) =
+            run.exec(&[CALLER, NETWORK_FEE_ACCOUNT, INFRA_FEE_ACCOUNT], &[]);
+        assert_eq!(result.unwrap().tx_gas_used(), 21_000);
+        assert_eq!(
+            balances,
+            [CALLER_BALANCE - 210_000 + refund, 126_000 - refund, 84_000].map(U256::from)
+        );
+    }
+}
+
+#[test]
+fn poster_units_survive_revert_and_receipt_override() {
+    let mut run = Run::new(ArbOsVersion::V61);
+    run.code = hex!("60006000fd").to_vec();
+    run.encoded = vec![1, 2, 3];
+    let pricing = ArbOsStorage::L1_PRICING;
+    let units = pricing.slot(l1_pricing::UNITS_SINCE_UPDATE);
+    run.arbos.extend([
+        (units, U256::from(7)),
+        (pricing.slot(l1_pricing::PRICE_PER_UNIT), U256::from(3)),
+    ]);
+    // Seven compressed bytes, 112 calldata units, floor(112 * 3 / 10) gas.
+    for (override_gas, expected) in [(0, 33), (19, 19)] {
+        run.poster_gas = override_gas;
+        let (result, _, after) = run.exec(&[], &[units]);
+        let result = result.unwrap();
+        assert_eq!(result.stop, InstrStop::Revert);
+        assert_eq!(result.ext.poster_gas, expected);
+        assert_eq!(after, [U256::from(119)]);
+    }
+}
+
+#[test]
+fn estimate_uses_nitro_synthetic_signature_and_defaults() {
+    let tx = ArbTxEnvelope::from(eip1559(0, 0));
+    // Dynamic fee transaction with Nitro's Keccak prefixes, zero chain ID and V = 126483.
+    assert_eq!(
+        tx.estimate_encoding(false),
+        hex!(
+            "02f8778088a844cbcad86eb8498439ba7d2684f1aa387f84b8480ca2"
+            "94000000000000000000000000000000000000c0de8080c08301ee13"
+            "a0ef22bddd350b943170a67d35191c27e310709a28c38b5762a152ff640108f5b2"
+            "a0a9463b19d1148abedba3d6925530d4465b271ce2cc61f80b1a0a80fd73eab881"
+        )
+    );
+}
+
+#[test]
+fn estimate_pads_poster_gas_independently_of_limit_and_coinbase() {
+    let mut run = Run::new(ArbOsVersion::V61);
+    run.eth_call = true;
+    let pricing = ArbOsStorage::L1_PRICING;
+    let units = pricing.slot(l1_pricing::UNITS_SINCE_UPDATE);
+    run.arbos.push((pricing.slot(l1_pricing::PRICE_PER_UNIT), U256::from(3)));
+    let (call, _, after) = run.exec(&[], &[units]);
+    assert_eq!(call.unwrap().tx_gas_used(), 21_000);
+    assert_eq!(after, [U256::ZERO]);
+
+    run.estimate = true;
+    // 114 synthetic bytes, 118 after Brotli level zero. Round down at each step.
+    let padded = (118 + 16) * 16 * 101 / 100;
+    for (limit, coinbase, min) in [
+        (30_000, BATCH_POSTER_ADDRESS, 4),
+        (1_000_000, Address::ZERO, 4),
+        (1_000_000, BATCH_POSTER_ADDRESS, 9),
+    ] {
+        run.tx = legacy(BASEFEE as u128, limit, TxKind::Call(CONTRACT), Vec::new());
+        run.coinbase = coinbase;
+        run.arbos
+            .push((ArbOsStorage::L2_PRICING.slot(l2_pricing::MIN_BASE_FEE_WEI), U256::from(min)));
+        let (result, _, after) = run.exec(&[], &[units]);
+        let result = result.unwrap();
+        let gas = padded * 3 * 110 / 100 / (BASEFEE * 7 / 8).max(min);
+        assert_eq!(after, [U256::from(padded)]);
+        assert_eq!(result.ext.poster_gas, gas);
+        assert_eq!(result.ext.poster_fee, U256::from(gas * BASEFEE));
+        assert_eq!(result.tx_gas_used(), 21_000 + gas);
+    }
+}
+
+#[test]
+fn estimate_without_l1_price_charges_no_poster_gas() {
+    let mut run = Run::new(ArbOsVersion::V61);
+    run.estimate = true;
+    let result = run.exec(&[], &[]).0.unwrap();
+    assert_eq!(result.ext.poster_gas, 0);
+    assert_eq!(result.tx_gas_used(), 21_000);
 }
 
 fn legacy(gas_price: u128, gas_limit: u64, to: TxKind, input: Vec<u8>) -> TxEnvelope {

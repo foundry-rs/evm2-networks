@@ -21,4 +21,6 @@ evm2-macros.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+alloy-rlp = { version = "0.3", default-features = false }
 alloy-sol-types.workspace = true
+brotli = "8"

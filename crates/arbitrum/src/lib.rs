@@ -20,21 +20,21 @@
 //!
 //! Callers replaying a block read the ArbOS version and the L1 block number from the header
 //! ([`ArbHeaderInfo::from_mix_hash`]), set the block environment with `prevrandao` 1 and no blob
-//! base fee, and take each transaction's poster gas from its receipt's `gasUsedForL1`. Nitro
-//! blocks carry no parent beacon block root, even from Cancun.
+//! base fee, and set the L2 parent hash to advance L1 history. Signed envelopes retain the bytes
+//! used for Brotli pricing. A receipt's `gasUsedForL1` can override the calculated gas. Nitro
+//! blocks carry no parent beacon block root, even from Cancun. For unsigned gas estimates, use
+//! [`ArbTxEnvelope::set_estimate`] to charge Nitro's padded poster cost.
 //!
 //! Not covered:
 //!
 //! - Nitro's own transaction types ([`is_arbitrum_tx_type`]): deposits, L1-to-L2 messages,
 //!   retryable tickets and redeems, and the internal transactions starting each block and reporting
 //!   batches. Block execution applies them; RPC block decoding needs to accept them.
-//! - Computing the poster gas, which needs the brotli-compressed size of the signed transaction,
-//!   and the calldata units it adds to the L1 pricing state (`AddToUnitsSinceUpdate`).
 //! - Stylus (WASM) programs, which abort the transaction with
 //!   [`StylusUnsupported`](instructions::StylusUnsupported). Deploying Stylus code fails under
 //!   EIP-3541 as in plain Ethereum.
-//! - The multi-dimensional gas model of ArbOS 60 and later: its constraint backlogs and the
-//!   multi-gas refund. Arbitrum One uses the single-gas constraint model.
+//! - Configured multi-dimensional resource backlogs. The ArbOS 60 refund uses Nitro's fallback
+//!   state base fee. Replaying it requires state with the block's price update applied.
 //! - The ArbOS precompiles other than `ArbSys`, `ArbInfo` and `ArbGasInfo`, the `ArbSys` methods
 //!   sending L2-to-L1 messages, and `ArbSys.myCallersAddressWithoutAliasing` called below the
 //!   top-level frame, which abort the transaction with [`ArbOsPrecompileUnsupported`].
