@@ -8,6 +8,7 @@ They are not officially maintained by Tempo.
 
 - [`op-evm2`](crates/op) - OP Stack execution, including deposits, L1 data fees, and operator fees.
 - [`base-evm2`](crates/base) - Base execution, including deposits, native precompiles, and EIP-8130 transactions.
+- [`arbitrum`](crates/arbitrum) - Arbitrum Nitro execution for signed Ethereum transactions, including ArbOS precompiles and L1 poster gas accounting.
 
 ## License
 
