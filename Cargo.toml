@@ -29,8 +29,8 @@ unreachable_pub = "warn"
 unused_must_use = "warn"
 
 [workspace.dependencies]
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "55f3b38d95a42ae1fa1ab3b8e822a2e653ef83e8", default-features = false, features = ["std"] }
-evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "55f3b38d95a42ae1fa1ab3b8e822a2e653ef83e8" }
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f", default-features = false, features = ["std"] }
+evm2-macros = { git = "https://github.com/alloy-rs/evm2", rev = "1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f" }
 
 # alloy: match Foundry's versions.
 alloy-consensus = { version = "2.5.0", default-features = false }
