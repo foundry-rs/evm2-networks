@@ -10,8 +10,10 @@ use crate::{
     is_arbitrum_chain,
     state::{ArbOsStorage, l1_pricing, l2_pricing, root},
 };
-use alloy_consensus::{TxEip1559, TxLegacy, transaction::Recovered};
-use alloy_primitives::{Address, TxKind, U256, address, b256, hex, uint};
+use alloy_consensus::{
+    EthereumTxEnvelope, SignableTransaction, TxEip1559, TxLegacy, transaction::Recovered,
+};
+use alloy_primitives::{Address, Signature, TxKind, U256, address, b256, hex, keccak256, uint};
 use evm2::{
     TxResult,
     bytecode::Bytecode,
@@ -189,6 +191,23 @@ fn state_price_refund_only_on_arbos_60() {
 }
 
 #[test]
+fn unfunded_state_refund_keeps_settlement_and_backlog() {
+    let mut run = Run::new(ArbOsVersion::V60);
+    run.poster_gas = 1_000;
+    let pricing = ArbOsStorage::L2_PRICING;
+    run.arbos.extend([
+        (pricing.slot(l2_pricing::BASE_FEE_WEI), U256::from(8)),
+        (pricing.slot(l2_pricing::MIN_BASE_FEE_WEI), U256::from(8)),
+    ]);
+    // The requested 44,000 wei exceeds the network's 42,000 wei share.
+    let watch = [CALLER, NETWORK_FEE_ACCOUNT, INFRA_FEE_ACCOUNT, L1_PRICER_FUNDS_POOL_ADDRESS];
+    let (result, balances, backlog) = run.exec(&watch, &[pricing.slot(l2_pricing::GAS_BACKLOG)]);
+    assert!(result.unwrap().status);
+    assert_eq!(balances, [CALLER_BALANCE - 220_000, 42_000, 168_000, 10_000].map(U256::from));
+    assert_eq!(backlog, [U256::from(21_000)]);
+}
+
+#[test]
 fn poster_units_survive_revert_and_receipt_override() {
     let mut run = Run::new(ArbOsVersion::V61);
     run.code = hex!("60006000fd").to_vec();
@@ -207,6 +226,82 @@ fn poster_units_survive_revert_and_receipt_override() {
         assert_eq!(result.stop, InstrStop::Revert);
         assert_eq!(result.ext.poster_gas, expected);
         assert_eq!(after, [U256::from(119)]);
+    }
+}
+
+#[test]
+fn configured_poster_levels_match_nitro_encoder_revision() {
+    // Two identical 32 KiB fragments. Brotli 1.2.1 is one byte shorter at levels 2 and 3.
+    let mut seed = 42u32;
+    let fragment = (0..32768)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        })
+        .collect::<Vec<_>>();
+    let mut run = Run::new(ArbOsVersion::V61);
+    run.encoded = fragment.repeat(2);
+    let units = ArbOsStorage::L1_PRICING.slot(l1_pricing::UNITS_SINCE_UPDATE);
+    for (level, size) in [32912, 32886, 32824, 32802, 32799].into_iter().enumerate() {
+        run.arbos
+            .push((ArbOsStorage::ROOT.slot(root::BROTLI_COMPRESSION_LEVEL), U256::from(level)));
+        let (result, _, after) = run.exec(&[], &[units]);
+        assert!(result.unwrap().status);
+        assert_eq!(after, [U256::from(size * 16)], "level {level}");
+    }
+}
+
+#[test]
+fn signed_poster_units_match_nitro_across_fragments() {
+    // Signed with eth-account. Sizes from Nitro's brotli f4153a0, window 22, FINISH.
+    let input = (0..128u8).flat_map(|i| keccak256([i]).0).collect::<Vec<_>>();
+    let legacy = TxLegacy {
+        chain_id: Some(ARBITRUM_ONE_CHAIN_ID),
+        gas_price: 10,
+        gas_limit: 1_000_000,
+        to: TxKind::Call(CONTRACT),
+        input: input.clone().into(),
+        ..Default::default()
+    }
+    .into_signed(Signature::new(
+        uint!(0xbab1c89706ec1c1ddbd3827d791d186c35c099c4b70fea55255c9f51b391eede_U256),
+        uint!(0xc3e204201316d75517e35b450ba53824b98d81b19cf37d0878c6117c44eb2e6_U256),
+        false,
+    ));
+    let typed = TxEip1559 {
+        chain_id: ARBITRUM_ONE_CHAIN_ID,
+        max_fee_per_gas: 10,
+        gas_limit: 1_000_000,
+        to: TxKind::Call(CONTRACT),
+        input: input.repeat(2).into(),
+        ..Default::default()
+    }
+    .into_signed(Signature::new(
+        uint!(0xb5f8e51d37639d13366a9c4240b16235f96a8ff6708ae7d21fbf2260b798f027_U256),
+        uint!(0x26764651291ab3379ad5d9156e801bfa145aae47c49d144843787be43d3fe7f8_U256),
+        true,
+    ));
+    for (envelope, sizes) in [
+        (EthereumTxEnvelope::Legacy(legacy), [4204u64, 4204]),
+        (EthereumTxEnvelope::Eip1559(typed), [4289, 4294]),
+    ] {
+        let signed = ArbTxEnvelope::from(envelope);
+        let mut run = Run::new(ArbOsVersion::V61);
+        run.tx = signed.tx;
+        run.encoded = signed.encoded.to_vec();
+        let pricing = ArbOsStorage::L1_PRICING;
+        run.arbos.push((pricing.slot(l1_pricing::PRICE_PER_UNIT), U256::from(3)));
+        for (level, size) in sizes.into_iter().enumerate() {
+            run.arbos
+                .push((ArbOsStorage::ROOT.slot(root::BROTLI_COMPRESSION_LEVEL), U256::from(level)));
+            for (receipt, gas) in [(0, size * 16 * 3 / BASEFEE), (19, 19)] {
+                run.poster_gas = receipt;
+                let (result, _, units) =
+                    run.exec(&[], &[pricing.slot(l1_pricing::UNITS_SINCE_UPDATE)]);
+                assert_eq!(units, [U256::from(size * 16)]);
+                assert_eq!(result.unwrap().ext.poster_gas, gas);
+            }
+        }
     }
 }
 

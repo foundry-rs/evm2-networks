@@ -21,7 +21,7 @@ use crate::{
 };
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, U256, U512};
-use brotli::{BrotliCompress, enc::BrotliEncoderParams};
+use brotlic::{BrotliEncoderOptions, Quality, WindowSize, encode::BrotliOperation};
 use evm2::{
     DatabaseError, EvmFeatures, SpecId, TxResult,
     ethereum::{
@@ -53,9 +53,6 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         if host.ext().preserve_transaction {
             *floor_gas = 0;
             return Ok(());
-        }
-        if let Some(parent_hash) = host.block().ext.parent_hash {
-            ArbEvmFactory.prepare_l1_block_history(host, parent_hash)?;
         }
         let version = host.config_spec_id();
         let basefee = host.block().basefee;
@@ -91,15 +88,9 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         } else if estimate || (sequenced && !envelope.encoded.is_empty()) {
             // Estimates always use the batch poster, regardless of the block beneficiary.
             let fake = estimate.then(|| envelope.estimate_encoding(drop_tip));
-            let mut encoded = fake.as_deref().unwrap_or(&envelope.encoded);
+            let encoded = fake.as_deref().unwrap_or(&envelope.encoded);
             let level = ArbOsStorage::ROOT.get(state, root::BROTLI_COMPRESSION_LEVEL)?;
-            let params = BrotliEncoderParams {
-                quality: level.min(U256::from(11)).to(),
-                lgwin: 22,
-                ..Default::default()
-            };
-            let size = BrotliCompress(&mut encoded, &mut std::io::sink(), &params)
-                .map_err(HandlerError::external)?;
+            let size = poster_size(encoded, level.saturating_to())?;
             let mut units = U256::from(size) * U256::from(16);
             if estimate {
                 // PosterDataCost adds 16 bytes before padding the calldata units by 1%.
@@ -155,6 +146,12 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
     ) -> HandlerResult<()> {
         if host.ext().preserve_transaction {
             return Ok(());
+        }
+        // Keep implicit history outside message rollback but inside transaction discard.
+        if let Some(parent_hash) = host.block().ext.parent_hash {
+            ArbEvmFactory::record_l1_history(host, parent_hash, |evm, offset, value| {
+                ArbOsStorage::BLOCKHASHES.set(evm.state_mut(), offset, value)
+            })?;
         }
         host.ext_mut().sender = caller;
         let gas_limit = U256::from(envelope.tx.gas_limit());
@@ -236,10 +233,9 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
             let price = ArbOsStorage::L2_PRICING.get(state, l2_pricing::BASE_FEE_WEI)?;
             let cost = price.saturating_mul(U256::from(gas_used.saturating_add(result.refunded)));
             let refund = (basefee * U256::from(gas_used)).saturating_sub(cost);
-            if !refund.is_zero() && !state.transfer(&network_fee_account, &caller, &refund)? {
-                return Err(HandlerError::external(std::io::Error::other(
-                    "network fee account cannot fund ArbOS 60 refund",
-                )));
+            if !refund.is_zero() {
+                // Nitro's system burner skips an unfunded transfer without reverting the tx.
+                state.transfer(&network_fee_account, &caller, &refund)?;
             }
         }
 
@@ -249,6 +245,25 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         }
         Ok(result)
     }
+}
+
+/// Nitro's `arbcompress.CompressLevel` finishes the entire input in one operation. At fast
+/// qualities, splitting the input into chunks loses matches across fragment boundaries.
+fn poster_size(encoded: &[u8], level: u8) -> HandlerResult<usize> {
+    let mut encoder = BrotliEncoderOptions::new()
+        .quality(Quality::new(level.min(11)).unwrap())
+        .window_size(WindowSize::new(22).unwrap())
+        .build()
+        .map_err(HandlerError::external)?;
+    // Nitro's compressedBufferSizeFor also covers levels 0 and 1 without a compress_bound.
+    let mut output = vec![0; encoded.len() + (encoded.len() >> 10) * 8 + 64];
+    let result = encoder
+        .compress(encoded, &mut output, BrotliOperation::Finish)
+        .map_err(HandlerError::external)?;
+    if !encoder.is_finished() {
+        return Err(HandlerError::external(std::io::Error::other("incomplete poster compression")));
+    }
+    Ok(result.bytes_written)
 }
 
 /// Returns whether the transaction pays its full effective gas price (`TxProcessor.CollectTips`).

@@ -178,8 +178,7 @@ mod tests {
         )
     }
 
-    #[test]
-    fn blockhash_requires_preparation_before_reusing_a_slot() {
+    fn blockhash_replay() -> (ArbEvm<'static>, Recovered<ArbTxEnvelope>) {
         let contract = Address::repeat_byte(0xaa);
         let mut db = InMemoryDB::default();
         // Return BLOCKHASH(256).
@@ -190,13 +189,43 @@ mod tests {
             &ArbOsStorage::L2_PRICING.slot(l2_pricing::PER_BLOCK_GAS_LIMIT),
             &U256::from(1_000_000),
         );
-        let mut evm = replay(257, db);
         let tx = TxEnvelope::Legacy(TxLegacy {
             gas_limit: 100_000,
             to: TxKind::Call(contract),
             ..Default::default()
         });
-        let tx = Recovered::new_unchecked(ArbTxEnvelope::from(tx), Address::ZERO);
+        (replay(257, db), Recovered::new_unchecked(ArbTxEnvelope::from(tx), Address::ZERO))
+    }
+
+    #[test]
+    fn implicit_history_follows_transaction_outcome() {
+        let (mut evm, tx) = blockhash_replay();
+        let history = ArbOsStorage::BLOCKHASHES;
+        let mut block = *evm.block();
+        let first = B256::repeat_byte(0xab);
+        block.ext.parent_hash = Some(first);
+        evm.set_block(block);
+        let invalid = Recovered::new_unchecked(
+            ArbTxEnvelope::from(TxEnvelope::Legacy(TxLegacy::default())),
+            Address::ZERO,
+        );
+        assert!(evm.transact(&invalid).is_err());
+        assert_eq!(history.get(evm.state_mut(), 0).unwrap(), U256::from(256));
+        assert_eq!(evm.transact(&tx).unwrap().discard().output.as_ref(), first.as_slice());
+        assert_eq!(history.get(evm.state_mut(), 0).unwrap(), U256::from(256));
+        assert_eq!(history.get(evm.state_mut(), 1).unwrap(), U256::ONE);
+
+        let second = B256::repeat_byte(0xcd);
+        block.ext.parent_hash = Some(second);
+        evm.set_block(block);
+        assert_eq!(evm.transact(&tx).unwrap().commit().output.as_ref(), second.as_slice());
+        assert_eq!(history.get(evm.state_mut(), 0).unwrap(), U256::from(257));
+        assert_eq!(B256::from(history.get(evm.state_mut(), 1).unwrap()), second);
+    }
+
+    #[test]
+    fn blockhash_requires_preparation_before_reusing_a_slot() {
+        let (mut evm, tx) = blockhash_replay();
         let Err(HandlerError::Fatal(error)) = evm.transact(&tx) else {
             panic!("expected a fatal BLOCKHASH error");
         };

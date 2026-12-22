@@ -93,6 +93,18 @@ impl ArbEvmFactory {
         evm: &mut ArbEvm<'_>,
         parent_hash: B256,
     ) -> Result<(), DatabaseError> {
+        Self::record_l1_history(evm, parent_hash, |evm, offset, value| {
+            let key = ArbOsStorage::BLOCKHASHES.slot(offset);
+            evm.overlay_db_mut().insert_account_storage(&ARBOS_STATE_ADDRESS, &key, &value);
+            Ok(())
+        })
+    }
+
+    pub(crate) fn record_l1_history(
+        evm: &mut ArbEvm<'_>,
+        parent_hash: B256,
+        mut set: impl FnMut(&mut ArbEvm<'_>, u64, U256) -> Result<(), DatabaseError>,
+    ) -> Result<(), DatabaseError> {
         let Some(current) = evm.block().ext.l1_block_number else { return Ok(()) };
         let history = ArbOsStorage::BLOCKHASHES;
         let stored = history.get(evm.state_mut(), 0)?.saturating_to::<u64>();
@@ -112,27 +124,24 @@ impl ArbEvmFactory {
                 numbered = version >= U256::from(u64::from(ArbOsVersion::V8));
             }
         }
-        let db = evm.state_mut().overlay_db_mut();
-        let mut set = |offset, value| {
-            db.insert_account_storage(&ARBOS_STATE_ADDRESS, &history.slot(offset), &value);
-        };
         let mut input = [0; 40];
         input[..32].copy_from_slice(parent_hash.as_slice());
         for number in first..last {
             if numbered {
                 input[32..].copy_from_slice(&number.to_le_bytes());
             }
-            set(1 + number % 256, keccak256(input).into());
+            set(evm, 1 + number % 256, keccak256(input).into())?;
         }
-        set(1 + last % 256, parent_hash.into());
-        set(0, U256::from(current));
-        Ok(())
+        set(evm, 1 + last % 256, parent_hash.into())?;
+        set(evm, 0, U256::from(current))
     }
 
     /// Seeds the ArbOS execution state in the accepted overlay of an empty local chain.
     ///
     /// Call once before the first transaction, never when forking. A nonzero ArbOS version
     /// indicates that the chain is already initialized and leaves all state untouched.
+    /// The local block supplies the starting base fee. L1 posting costs remain zero unless
+    /// the caller configures the chain's L1 price per unit.
     pub fn initialize_local_state(&self, evm: &mut ArbEvm<'_>) -> Result<(), DatabaseError> {
         let root = ArbOsStorage::ROOT;
         if !root.get(evm.state_mut(), VERSION_OFFSET)?.is_zero() {
@@ -154,9 +163,17 @@ impl ArbEvmFactory {
             set(root, root::BROTLI_COMPRESSION_LEVEL, U256::ONE);
         }
 
-        // Nitro's l2pricing.InitialPerBlockGasLimitV0/V6 and InitialPerTxGasLimitV50.
+        // Nitro's l2pricing.InitializeL2PricingState and fresh chain upgrades.
         let pricing = ArbOsStorage::L2_PRICING;
-        let block_limit = if spec.enables(ArbOsVersion::V6) { 32_000_000 } else { 20_000_000 };
+        let (speed, block_limit) = if spec.enables(ArbOsVersion::V6) {
+            (7_000_000, 32_000_000)
+        } else {
+            (1_000_000, 20_000_000)
+        };
+        set(pricing, l2_pricing::SPEED_LIMIT_PER_SECOND, U256::from(speed));
+        set(pricing, l2_pricing::MIN_BASE_FEE_WEI, U256::from(100_000_000));
+        set(pricing, l2_pricing::PRICING_INERTIA, U256::from(102));
+        set(pricing, l2_pricing::BACKLOG_TOLERANCE, U256::from(10));
         set(pricing, l2_pricing::BASE_FEE_WEI, basefee);
         set(pricing, l2_pricing::PER_BLOCK_GAS_LIMIT, U256::from(block_limit));
         if spec.enables(ArbOsVersion::V50) {
@@ -177,9 +194,10 @@ impl ArbEvmFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ARB_SYS_ADDRESS, ArbTxEnvelope};
+    use crate::{ARB_GAS_INFO_ADDRESS, ARB_SYS_ADDRESS, ArbTxEnvelope, precompiles::IArbGasInfo};
     use alloy_consensus::{TxLegacy, transaction::Recovered};
     use alloy_primitives::{Address, TxKind, hex};
+    use alloy_sol_types::SolCall;
     use evm2::{ethereum::TxEnvelope, evm::InMemoryDB, interpreter::InstrStop};
 
     fn local_evm(spec: ArbOsVersion) -> ArbEvm<'static> {
@@ -190,6 +208,62 @@ mod tests {
         };
         let version = ArbEvmFactory.version(spec, 31337);
         ArbEvmFactory.create_evm(spec, version, block, InMemoryDB::default())
+    }
+
+    fn gas_info_call(evm: &mut ArbEvm<'_>, selector: [u8; 4]) -> U256 {
+        let sender = Address::repeat_byte(0xaa);
+        evm.overlay_db_mut().insert_account_info(
+            &sender,
+            AccountInfo::default().with_balance(U256::from(10_000_000)),
+        );
+        let tx = TxEnvelope::Legacy(TxLegacy {
+            gas_limit: 100_000,
+            gas_price: 7,
+            to: TxKind::Call(ARB_GAS_INFO_ADDRESS),
+            input: selector.into(),
+            ..Default::default()
+        });
+        let tx = Recovered::new_unchecked(ArbTxEnvelope::from(tx), sender);
+        let result = evm.transact(&tx).unwrap().discard();
+        assert!(result.status);
+        U256::from_be_slice(&result.output[..32])
+    }
+
+    #[test]
+    fn local_gas_info_returns_nitro_pricing_defaults() {
+        for (spec, speed) in [(ArbOsVersion::V5, 1_000_000), (ArbOsVersion::V50, 7_000_000)] {
+            let mut evm = local_evm(spec);
+            ArbEvmFactory.initialize_local_state(&mut evm).unwrap();
+            for (selector, expected) in [
+                (IArbGasInfo::getGasAccountingParamsCall::SELECTOR, speed),
+                (IArbGasInfo::getMinimumGasPriceCall::SELECTOR, 100_000_000),
+                (IArbGasInfo::getPricingInertiaCall::SELECTOR, 102),
+                (IArbGasInfo::getGasBacklogToleranceCall::SELECTOR, 10),
+            ] {
+                assert_eq!(gas_info_call(&mut evm, selector), U256::from(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_call_preserves_only_the_enclosing_transaction() {
+        let mut evm = local_evm(ArbOsVersion::V50);
+        ArbEvmFactory.initialize_local_state(&mut evm).unwrap();
+        let outer = ArbEvmExt {
+            sender: Address::repeat_byte(0xcc),
+            paid_gas_price: U256::from(9),
+            poster_gas: 31,
+            poster_fee: U256::from(279),
+            preserve_transaction: true,
+            ..Default::default()
+        };
+        *evm.ext_mut() = outer;
+        let selector = IArbGasInfo::getCurrentTxL1GasFeesCall::SELECTOR;
+        assert_eq!(gas_info_call(&mut evm, selector), outer.poster_fee);
+        assert_eq!(*evm.ext(), outer);
+        evm.ext_mut().preserve_transaction = false;
+        assert_eq!(gas_info_call(&mut evm, selector), U256::ZERO);
+        assert_eq!(evm.ext().sender, Address::repeat_byte(0xaa));
     }
 
     #[test]
