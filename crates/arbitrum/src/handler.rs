@@ -15,12 +15,13 @@
 //! - grow the L2 gas backlog by the compute gas.
 
 use crate::{
-    ArbEvm, ArbEvmExt, ArbEvmTypes, ArbOsVersion, ArbTxEnvelope, ArbTxResultExt,
+    ArbEvm, ArbEvmExt, ArbEvmFactory, ArbEvmTypes, ArbOsVersion, ArbTxEnvelope, ArbTxResultExt,
     BATCH_POSTER_ADDRESS, L1_PRICER_FUNDS_POOL_ADDRESS,
     state::{ArbOsStorage, l1_pricing, l2_pricing, root},
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, U256, U512};
+use brotlic::{BrotliEncoderOptions, Quality, WindowSize, encode::BrotliOperation};
 use evm2::{
     DatabaseError, EvmFeatures, SpecId, TxResult,
     ethereum::{
@@ -49,6 +50,10 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         _initial_state_gas: &mut u64,
         floor_gas: &mut u64,
     ) -> HandlerResult<()> {
+        if host.ext().preserve_transaction {
+            *floor_gas = 0;
+            return Ok(());
+        }
         let version = host.config_spec_id();
         let basefee = host.block().basefee;
         let tx = &envelope.tx;
@@ -68,6 +73,7 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         }
         let paid_gas_price = if drop_tip { basefee } else { gas_price };
 
+        let sequenced = host.block().beneficiary == BATCH_POSTER_ADDRESS;
         let state = host.state_mut();
         if !version.enables(ArbOsVersion::V40)
             || !ArbOsStorage::FEATURES.get(state, 0)?.bit(INCREASED_CALLDATA_PRICE_FEATURE_BIT)
@@ -75,11 +81,48 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
             *floor_gas = 0;
         }
 
-        let poster_gas = if basefee.is_zero() { 0 } else { envelope.poster_gas };
         let poster_price = if paid_gas_price.is_zero() { basefee } else { paid_gas_price };
+        let estimate = envelope.estimate && envelope.encoded.is_empty();
+        let poster_gas = if basefee.is_zero() {
+            0
+        } else if estimate || (sequenced && !envelope.encoded.is_empty()) {
+            // Estimates always use the batch poster, regardless of the block beneficiary.
+            let fake = estimate.then(|| envelope.estimate_encoding(drop_tip));
+            let encoded = fake.as_deref().unwrap_or(&envelope.encoded);
+            let level = ArbOsStorage::ROOT.get(state, root::BROTLI_COMPRESSION_LEVEL)?;
+            let size = poster_size(encoded, level.saturating_to())?;
+            let mut units = U256::from(size) * U256::from(16);
+            if estimate {
+                // PosterDataCost adds 16 bytes before padding the calldata units by 1%.
+                units = (units + U256::from(16 * 16)) * U256::from(101) / U256::from(100);
+            }
+            let pricing = ArbOsStorage::L1_PRICING;
+            // Charge outside the message checkpoint, including when the message reverts.
+            let old = pricing.get(state, l1_pricing::UNITS_SINCE_UPDATE)?;
+            pricing.set(state, l1_pricing::UNITS_SINCE_UPDATE, old + units)?;
+            if let Some(gas) = envelope.poster_gas {
+                gas
+            } else {
+                let price = pricing.get(state, l1_pricing::PRICE_PER_UNIT)?;
+                if estimate {
+                    // GetPosterGas pads cost by 10% and discounts only the conversion price.
+                    let min = ArbOsStorage::L2_PRICING.get(state, l2_pricing::MIN_BASE_FEE_WEI)?;
+                    let adjusted = U512::from(poster_price) * U512::from(7) / U512::from(8);
+                    let cost =
+                        U512::from(price) * U512::from(units) * U512::from(11) / U512::from(10);
+                    (cost / adjusted.max(U512::from(min)).max(U512::ONE)).saturating_to()
+                } else {
+                    (price.saturating_mul(units) / poster_price).saturating_to()
+                }
+            }
+        } else {
+            envelope.poster_gas.unwrap_or_default()
+        };
         let poster_fee = poster_price * U256::from(poster_gas);
 
-        let gas_cap = if version.enables(ArbOsVersion::V50) {
+        let gas_cap = if envelope.eth_call {
+            u64::MAX
+        } else if version.enables(ArbOsVersion::V50) {
             let limit = ArbOsStorage::L2_PRICING.get(state, l2_pricing::PER_TX_GAS_LIMIT)?;
             limit.saturating_to::<u64>().saturating_sub(*intrinsic)
         } else {
@@ -90,7 +133,7 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         *intrinsic = charged.saturating_add(held_gas);
 
         *host.ext_mut() =
-            ArbEvmExt { sender: Address::ZERO, paid_gas_price, poster_gas, poster_fee, held_gas };
+            ArbEvmExt { paid_gas_price, poster_gas, poster_fee, held_gas, ..Default::default() };
         Ok(())
     }
 
@@ -101,6 +144,15 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         caller: Address,
         _upfront_fee: U256,
     ) -> HandlerResult<()> {
+        if host.ext().preserve_transaction {
+            return Ok(());
+        }
+        // Keep implicit history outside message rollback but inside transaction discard.
+        if let Some(parent_hash) = host.block().ext.parent_hash {
+            ArbEvmFactory::record_l1_history(host, parent_hash, |evm, offset, value| {
+                ArbOsStorage::BLOCKHASHES.set(evm.state_mut(), offset, value)
+            })?;
+        }
         host.ext_mut().sender = caller;
         let gas_limit = U256::from(envelope.tx.gas_limit());
         charge_upfront(host, caller, gas_limit * host.ext().paid_gas_price)?;
@@ -113,6 +165,9 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
         _envelope: &ArbTxEnvelope,
         mut gas: GasSettlement<ArbEvmTypes>,
     ) -> HandlerResult<TxResult<ArbEvmTypes>> {
+        if host.ext().preserve_transaction {
+            return finalize_gas(host, gas);
+        }
         let ArbEvmExt { paid_gas_price, poster_gas, poster_fee, held_gas, .. } = *host.ext();
         let caller = gas.caller;
         let gas_limit = gas.gas_limit;
@@ -172,12 +227,43 @@ impl TxHandlerHooks<ArbEvmTypes> for ArbHandlerHooks {
             )?;
         }
 
+        // Only ArbOS 60 prices the pre-refund gas at the next block's state base fee.
+        // Nitro never configured per-resource prices, so every resource has the same rate.
+        if version == ArbOsVersion::V60 {
+            let price = ArbOsStorage::L2_PRICING.get(state, l2_pricing::BASE_FEE_WEI)?;
+            let cost = price.saturating_mul(U256::from(gas_used.saturating_add(result.refunded)));
+            let refund = (basefee * U256::from(gas_used)).saturating_sub(cost);
+            if !refund.is_zero() {
+                // Nitro's system burner skips an unfunded transfer without reverting the tx.
+                state.transfer(&network_fee_account, &caller, &refund)?;
+            }
+        }
+
         if !paid_gas_price.is_zero() {
             let compute_gas = if gas_used > poster_gas { compute_gas } else { gas_used };
             grow_backlog(state, version, compute_gas)?;
         }
         Ok(result)
     }
+}
+
+/// Nitro's `arbcompress.CompressLevel` finishes the entire input in one operation. At fast
+/// qualities, splitting the input into chunks loses matches across fragment boundaries.
+fn poster_size(encoded: &[u8], level: u8) -> HandlerResult<usize> {
+    let mut encoder = BrotliEncoderOptions::new()
+        .quality(Quality::new(level.min(11)).unwrap())
+        .window_size(WindowSize::new(22).unwrap())
+        .build()
+        .map_err(HandlerError::external)?;
+    // Nitro's compressedBufferSizeFor also covers levels 0 and 1 without a compress_bound.
+    let mut output = vec![0; encoded.len() + (encoded.len() >> 10) * 8 + 64];
+    let result = encoder
+        .compress(encoded, &mut output, BrotliOperation::Finish)
+        .map_err(HandlerError::external)?;
+    if !encoder.is_finished() {
+        return Err(HandlerError::external(std::io::Error::other("incomplete poster compression")));
+    }
+    Ok(result.bytes_written)
 }
 
 /// Returns whether the transaction pays its full effective gas price (`TxProcessor.CollectTips`).

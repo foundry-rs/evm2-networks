@@ -21,4 +21,7 @@ evm2-macros.workspace = true
 alloy-consensus.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+alloy-rlp = { version = "0.3", default-features = false }
 alloy-sol-types.workspace = true
+# Poster gas depends on the exact encoder. Match Nitro's Brotli f4153a0 encoder sources.
+brotlic = { git = "https://github.com/stefan-zander/brotlic", rev = "7574aa0fde2b387b0db9bb51b98b15ca9941f247" }

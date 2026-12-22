@@ -27,12 +27,12 @@
 //! - Arguments and results cost 3 gas per 32-byte word.
 
 use crate::{
-    ARBOS_ADDRESS, ArbEvm, ArbEvmTypes, ArbOsVersion,
+    ARBOS_ADDRESS, ArbEvm, ArbEvmTypes, ArbOsVersion, L1_PRICER_FUNDS_POOL_ADDRESS,
     state::{ArbOsStorage, l1_pricing, l2_pricing},
 };
 use alloc::{borrow::Cow, vec::Vec};
 use alloy_primitives::{Address, Bytes, U256, address, uint};
-use alloy_sol_types::{SolError, SolInterface, SolValue, sol};
+use alloy_sol_types::{SolCall, SolError, SolInterface, SolValue, sol};
 use core::{error::Error, fmt};
 use evm2::{
     Precompiles, SpecId,
@@ -90,6 +90,10 @@ const STORAGE_WRITE_GAS: u64 = 20_000;
 const ASSUMED_SIMPLE_TX_SIZE: u64 = 140;
 /// Gas per non-zero calldata byte (EIP-2028).
 const TX_DATA_NON_ZERO_GAS: u64 = 16;
+/// Total refunds owed in the L1 batch poster table.
+const TOTAL_FUNDS_DUE: u64 = 0;
+/// Number of resources in Nitro's legacy multi-gas pricing model.
+const MULTI_GAS_RESOURCE_KINDS: usize = 9;
 
 /// Error aborting a transaction that calls an ArbOS precompile method this crate does not port.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +147,18 @@ sol! {
     /// Methods of `ArbGasInfo`.
     #[allow(missing_docs)]
     interface IArbGasInfo {
+        struct WeightedResource {
+            uint8 resource;
+            uint64 weight;
+        }
+
+        struct MultiGasConstraint {
+            WeightedResource[] resources;
+            uint32 adjustmentWindowSecs;
+            uint64 targetPerSec;
+            uint64 backlog;
+        }
+
         function getPricesInWeiWithAggregator(address aggregator) external view returns (uint256, uint256, uint256, uint256, uint256, uint256);
         function getPricesInWei() external view returns (uint256, uint256, uint256, uint256, uint256, uint256);
         function getPricesInArbGasWithAggregator(address aggregator) external view returns (uint256, uint256, uint256);
@@ -170,7 +186,7 @@ sol! {
         function getLastL1PricingSurplus() external view returns (int256);
         function getMaxBlockGasLimit() external view returns (uint64);
         function getGasPricingConstraints() external view returns (uint64[3][] memory);
-        function getMultiGasPricingConstraints() external view;
+        function getMultiGasPricingConstraints() external view returns (MultiGasConstraint[] memory);
         function getMultiGasBaseFee() external view returns (uint256[] memory);
     }
 }
@@ -217,6 +233,18 @@ fn revert_all(gas: &mut GasTracker) -> PrecompileError {
     PrecompileError::Revert(Bytes::new())
 }
 
+/// Nitro burns all gas on method OOG, but from ArbOS 11 reports a revert instead of a halt.
+/// Opening the ArbOS state happens before the method runs and still halts.
+fn burn(version: ArbOsVersion, gas: &mut GasTracker, amount: u64) -> Result<(), PrecompileError> {
+    gas.spend(amount).map_err(|_| {
+        if version.enables(ArbOsVersion::V11) {
+            revert_all(gas)
+        } else {
+            PrecompileHalt::OutOfGas.into()
+        }
+    })
+}
+
 /// Reads an ArbOS state value, paying for the storage read.
 fn read(
     evm: &mut ArbEvm<'_>,
@@ -224,7 +252,7 @@ fn read(
     storage: ArbOsStorage,
     offset: u64,
 ) -> Result<U256, PrecompileError> {
-    gas.spend(STORAGE_READ_GAS).map_err(|_| PrecompileHalt::OutOfGas)?;
+    burn(evm.config_spec_id(), gas, STORAGE_READ_GAS)?;
     Ok(storage.get(evm.state_mut(), offset)?)
 }
 
@@ -275,8 +303,7 @@ fn arb_sys(
                     return Err(PrecompileHalt::Other(Cow::Borrowed("invalid block number")).into());
                 }
                 let data = IArbSys::InvalidBlockNumber { requested, current }.abi_encode();
-                gas.spend(COPY_GAS * (data.len() as u64).div_ceil(32))
-                    .map_err(|_| PrecompileHalt::OutOfGas)?;
+                burn(version, gas, COPY_GAS * (data.len() as u64).div_ceil(32))?;
                 return Err(PrecompileError::Revert(data.into()));
             }
             Host::block_hash(evm, &requested)?.abi_encode()
@@ -318,16 +345,16 @@ fn arb_info(
     use IArbInfo::IArbInfoCalls as C;
     let Ok(call) = C::abi_decode(evm.message_input(message)) else { return Err(revert_all(gas)) };
     enter(message, gas, ARB_INFO_ADDRESS, Purity::View, true)?;
+    let version = evm.config_spec_id();
     let output = match call {
         C::getBalance(call) => {
-            gas.spend(700).map_err(|_| PrecompileHalt::OutOfGas)?;
+            burn(version, gas, 700)?;
             evm.state_mut().account(&call.account)?.balance().abi_encode()
         }
         C::getCode(call) => {
-            gas.spend(2_100).map_err(|_| PrecompileHalt::OutOfGas)?;
+            burn(version, gas, 2_100)?;
             let code = evm.state_mut().account(&call.account)?.load_code()?.original_bytes();
-            gas.spend(COPY_GAS * (code.len() as u64).div_ceil(32))
-                .map_err(|_| PrecompileHalt::OutOfGas)?;
+            burn(version, gas, COPY_GAS * (code.len() as u64).div_ceil(32))?;
             code.abi_encode()
         }
     };
@@ -387,12 +414,6 @@ fn arb_gas_info(
         let output = read(evm, gas, storage, offset)?.abi_encode();
         return finish(gas, output);
     }
-    let unsupported = |method| {
-        PrecompileError::fatal(ArbOsPrecompileUnsupported {
-            precompile: "ArbGasInfo",
-            method: Some(method),
-        })
-    };
     let output = match call {
         C::getPricesInWeiWithAggregator(_) | C::getPricesInWei(_) => {
             let wei_for_l1_calldata =
@@ -449,11 +470,36 @@ fn arb_gas_info(
             }
             values.abi_encode()
         }
-        C::getL1PricingSurplus(_) => return Err(unsupported("getL1PricingSurplus")),
-        C::getMultiGasPricingConstraints(_) => {
-            return Err(unsupported("getMultiGasPricingConstraints"));
+        C::getL1PricingSurplus(_) => {
+            let refunds = read(evm, gas, l1.open(&[0]), TOTAL_FUNDS_DUE)?;
+            let rewards = read(evm, gas, l1, l1_pricing::FUNDS_DUE_FOR_REWARDS)?;
+            let available = if version.enables(ArbOsVersion::V10) {
+                read(evm, gas, l1, l1_pricing::L1_FEES_AVAILABLE)?
+            } else {
+                evm.state_mut().account(&L1_PRICER_FUNDS_POOL_ADDRESS)?.balance()
+            };
+            // Wrapping subtraction gives the two's complement ABI word even for a deficit.
+            available.wrapping_sub(refunds).wrapping_sub(rewards).abi_encode()
         }
-        C::getMultiGasBaseFee(_) => return Err(unsupported("getMultiGasBaseFee")),
+        // Nitro still reads the legacy multi-gas slots for replay, ignoring their values.
+        C::getMultiGasPricingConstraints(_) => {
+            read(evm, gas, ArbOsStorage::MULTI_GAS_CONSTRAINTS, 0)?;
+            IArbGasInfo::getMultiGasPricingConstraintsCall::abi_encode_returns(&Vec::new())
+        }
+        C::getMultiGasBaseFee(_) => {
+            let fee = if version.enables(ArbOsVersion::V61) {
+                basefee
+            } else {
+                read(evm, gas, l2, l2_pricing::BASE_FEE_WEI)?
+            };
+            let fees = l2.open(&[2]);
+            let kinds = MULTI_GAS_RESOURCE_KINDS as u64;
+            // Current-block fees follow the next-block fees.
+            for kind in 0..kinds {
+                read(evm, gas, fees, kinds + kind)?;
+            }
+            vec![fee; MULTI_GAS_RESOURCE_KINDS].abi_encode()
+        }
         _ => unreachable!("stored getters are handled above"),
     };
     finish(gas, output)
@@ -505,3 +551,7 @@ pub fn arbitrum_precompiles(spec: ArbOsVersion) -> Precompiles<ArbEvmTypes> {
     ));
     Precompiles::new(Cow::Owned(map))
 }
+
+#[cfg(test)]
+#[path = "precompile_tests.rs"]
+mod tests;

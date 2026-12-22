@@ -1,7 +1,7 @@
 //! Arbitrum evm2 type family, opcode configuration and runtime version.
 
 use crate::{ArbOsVersion, ArbTxEnvelope, instructions};
-use alloy_primitives::{Address, U256};
+use alloy_primitives::{Address, B256, U256};
 use evm2::{
     Evm, EvmConfig, EvmConfigSelector, EvmFeatures, EvmTypesHost, ExecutionConfig, OpcodeConfig,
     SpecId, Version, env::BlockEnv, interpreter::op, spec_to_generic,
@@ -25,6 +25,11 @@ impl EvmTypesHost for ArbEvmTypes {
     type TxResultExt = ArbTxResultExt;
     type BlockEnvExt = ArbBlockEnvExt;
     type Host<'a> = Evm<'a, Self>;
+
+    fn delegation_resolves_to_empty_code(evm: &ArbEvm<'_>, target: &Address) -> bool {
+        // From Dia, delegation must not execute an ArbOS precompile's INVALID sentinel.
+        evm.config_spec_id().enables(ArbOsVersion::V50) && evm.precompiles().contains(target)
+    }
 }
 
 /// Arbitrum EVM instance.
@@ -46,9 +51,13 @@ pub struct ArbBlockEnvExt {
     /// records it; the header carries the same value
     /// ([`ArbHeaderInfo::l1_block_number`](crate::ArbHeaderInfo::l1_block_number)). `None` reads
     /// the ArbOS state, which is the right choice when the state already includes the internal
-    /// transaction. Set it from the header when replaying a block without its internal
-    /// transactions.
+    /// transaction. When skipping `startBlock`, set this from the header and call
+    /// [`ArbEvmFactory::prepare_l1_block_history`](crate::ArbEvmFactory::prepare_l1_block_history)
+    /// with the L2 parent hash before replay. Setting the number alone does not update the ring;
+    /// `BLOCKHASH` aborts if an in-range hash falls outside the stored history.
     pub l1_block_number: Option<u64>,
+    /// L2 parent hash when executing over the parent state without `startBlock`.
+    pub parent_hash: Option<B256>,
 }
 
 /// Arbitrum state owned by an EVM instance: the fee context of the current transaction (part of
@@ -69,6 +78,8 @@ pub struct ArbEvmExt {
     pub poster_fee: U256,
     /// Gas withheld from execution to cap it at the ArbOS gas limit, returned after execution.
     pub held_gas: u64,
+    /// Run a nested frame as part of the existing transaction without settling it again.
+    pub preserve_transaction: bool,
 }
 
 /// Arbitrum-specific transaction result fields.
