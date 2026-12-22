@@ -1,9 +1,13 @@
 //! Arc evm2 type family, opcode configuration and runtime version.
 
-use crate::{ArcSpecId, instructions};
+use crate::{ArcSpecId, instructions, transfer};
+use alloy_primitives::Bytes;
 use evm2::{
-    Evm, EvmConfig, EvmConfigSelector, EvmFeatures, EvmTypesHost, ExecutionConfig, OpcodeConfig,
-    SpecId, Version, ethereum::TxEnvelope, interpreter::op, spec_to_generic,
+    Evm, EvmConfig, EvmConfigSelector, EvmFeatures, EvmTypesHost, ExecutionConfig, ExecutionError,
+    OpcodeConfig, SpecId, Version,
+    ethereum::TxEnvelope,
+    interpreter::{Message, op},
+    spec_to_generic,
 };
 
 /// evm2 type family used by Arc execution.
@@ -21,6 +25,15 @@ impl EvmTypesHost for ArcEvmTypes {
     type TxResultExt = ();
     type BlockEnvExt = ();
     type Host<'a> = Evm<'a, Self>;
+
+    const MESSAGE_HOOKS: bool = true;
+
+    fn before_message(
+        host: &mut ArcEvm<'_>,
+        message: &Message<Self>,
+    ) -> Result<Option<Bytes>, ExecutionError> {
+        Ok(transfer::message_rejection(host, message)?.map(transfer::revert_reason))
+    }
 }
 
 /// Arc frame metadata. Only the direct child of `CallFrom` bypasses subcall dispatch.
@@ -42,14 +55,9 @@ impl<const BASE_SPEC_ID: u32> EvmConfig<ArcEvmTypes> for ArcConfig<BASE_SPEC_ID>
     const OPCODE_CONFIG: &'static OpcodeConfig<ArcEvmTypes> = &arc_opcode_config::<BASE_SPEC_ID>();
 }
 
-/// Returns Arc's opcode table, whose value-moving opcodes enforce the native USDC transfer rules.
+/// Returns Arc's opcode table. SELFDESTRUCT transfers value without entering a new frame.
 pub const fn arc_opcode_config<const BASE_SPEC_ID: u32>() -> OpcodeConfig<ArcEvmTypes> {
     let mut config = OpcodeConfig::base::<ArcConfig<BASE_SPEC_ID>>();
-    config.set_instruction::<instructions::call>(op::CALL, config.static_gas(op::CALL));
-    config
-        .set_instruction::<instructions::create<false>>(op::CREATE, config.static_gas(op::CREATE));
-    config
-        .set_instruction::<instructions::create<true>>(op::CREATE2, config.static_gas(op::CREATE2));
     config.set_instruction::<instructions::ArcSelfDestruct>(
         op::SELFDESTRUCT,
         config.static_gas(op::SELFDESTRUCT),

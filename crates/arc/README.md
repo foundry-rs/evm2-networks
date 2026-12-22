@@ -12,8 +12,8 @@ gas token, exposed as an ERC-20 at `0x3600…0000` whose balances live in native
   [`arc_spec_at_timestamp`] from the timestamp alone, which only mislabels testnet block 11172018
   (it shares Zero3's activation second; Zero3 to Zero6 change no execution rule in arc-node v0.8.6).
 - [`ArcEvmTypes`] is the evm2 type family. Arc's runtime version ([`arc_version`]) enables EIP-7708
-  `Transfer` logs on every hardfork, and its opcode table ([`arc_opcode_config`]) replaces `CALL`,
-  `CREATE`, `CREATE2` and `SELFDESTRUCT`.
+  `Transfer` logs on every hardfork. Its message hook checks `CALL`, `CREATE` and `CREATE2` after
+  inspector edits and before setup. Only `SELFDESTRUCT` needs an opcode override.
 - Native transfer rules ([`transfer`]): a value transfer from or to the zero address, from or to a
   blocklisted address, or to an account self-destructed in the same transaction reverts the frame
   before it runs, returning all its gas. The blocklist is the `NativeCoinControl` storage, read
@@ -33,12 +33,6 @@ gas token, exposed as an ERC-20 at `0x3600…0000` whose balances live in native
 
 ## Not covered
 
-- The first frame of a transaction: arc-node reverts a transaction sending value from or to the zero
-  address, or creating a contract with value at a blocklisted address. evm2's standard handlers
-  have no hook before the first frame, so these transactions fail validation with
-  [`ArcTxError::RejectedTransfer`] instead.
-- Transfer checks precede inspector hooks. Inspectors that rewrite a caller or create address
-  can change the transfer after it was checked.
 - Block execution: the `SystemAccounting` writes, the base fee computation, the beneficiary
   blocklist check and the EIP-2935 history writes run in arc-node's block executor.
 - Before Zero8, arc-node runs out of gas in `SELFDESTRUCT` when its beneficiary is outside the access

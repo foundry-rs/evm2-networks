@@ -487,7 +487,6 @@ dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
  "evm2",
- "evm2-macros",
  "slh-dsa",
  "thiserror",
 ]

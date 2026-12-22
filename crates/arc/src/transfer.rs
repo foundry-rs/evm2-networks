@@ -4,8 +4,8 @@ use crate::{ArcEvm, ArcEvmTypes, ArcHardfork, NATIVE_COIN_CONTROL_ADDRESS};
 use alloy_primitives::{Address, Bytes, keccak256};
 use alloy_sol_types::{Revert, SolError};
 use evm2::{
-    HostError,
-    interpreter::{GasTracker, Host, InstrStop, Message, MessageKind, MessageResult, Word},
+    DatabaseError,
+    interpreter::{Message, MessageKind, Word},
 };
 
 /// Revert reason of a transfer from or to a blocklisted address.
@@ -35,9 +35,14 @@ pub fn blocklist_slot(account: Address) -> Word {
 }
 
 /// Reads the blocklist status of `account`, unmetered but warming the slot as arc-node does.
-pub(crate) fn is_blocklisted(evm: &mut ArcEvm<'_>, account: Address) -> Result<bool, HostError> {
-    let load = evm.sload(&NATIVE_COIN_CONTROL_ADDRESS, &blocklist_slot(account), false)?;
-    Ok(!load.value.is_zero())
+pub(crate) fn is_blocklisted(
+    evm: &mut ArcEvm<'_>,
+    account: Address,
+) -> Result<bool, DatabaseError> {
+    let mut slot =
+        evm.state_mut().storage_slot(&NATIVE_COIN_CONTROL_ADDRESS, blocklist_slot(account))?;
+    slot.warm();
+    Ok(!slot.current().is_zero())
 }
 
 /// Returns why arc-node rejects a value transfer from `from` to `to`, if it does.
@@ -45,7 +50,7 @@ pub(crate) fn rejection(
     evm: &mut ArcEvm<'_>,
     from: Address,
     to: Address,
-) -> Result<Option<&'static str>, HostError> {
+) -> Result<Option<&'static str>, DatabaseError> {
     if from.is_zero() || to.is_zero() {
         return Ok(Some(ERR_ZERO_ADDRESS));
     }
@@ -68,41 +73,11 @@ pub(crate) fn rejection(
 pub(crate) fn message_rejection(
     evm: &mut ArcEvm<'_>,
     message: &Message<ArcEvmTypes>,
-) -> Result<Option<&'static str>, HostError> {
+) -> Result<Option<&'static str>, DatabaseError> {
     let moves_value =
         matches!(message.kind, MessageKind::Call | MessageKind::Create | MessageKind::Create2);
     if !moves_value || message.value.is_zero() {
         return Ok(None);
     }
     rejection(evm, message.caller, message.destination)
-}
-
-/// Returns the result of a frame arc-node rejects: a revert returning all its gas.
-pub(crate) fn rejected_result(
-    message: &Message<ArcEvmTypes>,
-    reason: &str,
-) -> MessageResult<ArcEvmTypes> {
-    let mut gas =
-        GasTracker::new_with_execution_gas_and_reservoir(message.gas_limit, message.reservoir);
-    gas.settle_gas(InstrStop::Revert);
-    MessageResult::<ArcEvmTypes> {
-        stop: InstrStop::Revert,
-        gas,
-        output: revert_reason(reason),
-        ..Default::default()
-    }
-}
-
-/// Executes `message`, or reports it as reverted when arc-node rejects its value transfer.
-pub(crate) fn execute_message(
-    evm: &mut ArcEvm<'_>,
-    message: &mut Message<ArcEvmTypes>,
-) -> Result<MessageResult<ArcEvmTypes>, HostError> {
-    match message_rejection(evm, message)? {
-        Some(reason) => {
-            let result = rejected_result(message, reason);
-            Ok(evm.execute_halted_message(message, result)?)
-        }
-        None => Ok(evm.execute_message(message)?),
-    }
 }

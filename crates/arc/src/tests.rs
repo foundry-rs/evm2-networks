@@ -12,11 +12,12 @@ use alloy_consensus::{TxEip1559, transaction::Recovered};
 use alloy_primitives::{Address, B256, Bytes, Log, TxKind, U256, address, b256};
 use alloy_sol_types::{SolCall, SolValue};
 use evm2::{
-    SpecId, TxResult,
+    Inspector, SpecId, TxResult,
     bytecode::Bytecode,
     env::BlockEnv,
     ethereum::TxEnvelope,
     evm::{AccountInfo, InMemoryDB, PrewarmSet, SYSTEM_ADDRESS, precompile::PrecompileProvider},
+    interpreter::{Interpreter, Message, MessageResult},
     registry::HandlerError,
 };
 
@@ -132,6 +133,13 @@ impl Run {
     }
 
     fn exec(&self) -> (Result<TxResult<ArcEvmTypes>, HandlerError>, Vec<U256>) {
+        self.exec_with(None)
+    }
+
+    fn exec_with(
+        &self,
+        inspector: Option<&mut dyn Inspector<ArcEvmTypes>>,
+    ) -> (Result<TxResult<ArcEvmTypes>, HandlerError>, Vec<U256>) {
         let mut db = InMemoryDB::default();
         // On Arc, the precompile accounts exist with nonce 1 and code `0xef`.
         for address in crate::ARC_PRECOMPILE_ADDRESSES {
@@ -180,7 +188,15 @@ impl Run {
             input: self.input.clone().into(),
             ..Default::default()
         });
-        let result = evm.transact(&Recovered::new_unchecked(tx, self.caller)).map(|tx| tx.commit());
+        let tx = Recovered::new_unchecked(tx, self.caller);
+        let result = match inspector {
+            Some(inspector) => evm.transact_with_inspector(&tx, inspector),
+            None => evm.transact(&tx),
+        }
+        .map(|tx| tx.commit());
+        if result.is_ok() {
+            assert_eq!(evm.read_account_info(&self.caller).unwrap().unwrap().nonce, 1);
+        }
         let balances = [CALLER, CONTRACT, OTHER, BENEFICIARY]
             .iter()
             .map(|address| {
@@ -299,14 +315,24 @@ fn blocklisted_sender_and_recipient_are_rejected() {
 }
 
 #[test]
-fn first_frame_value_to_zero_address_is_rejected() {
+fn first_frame_reverts_keep_nonce_and_fees() {
     let mut run = Run::new(Address::ZERO);
     run.value = 1;
-    let (result, _) = run.exec();
-    assert_eq!(
-        result.unwrap_err().external_ref(),
-        Some(&ArcTxError::RejectedTransfer(ERR_ZERO_ADDRESS))
-    );
+    run.blocklist = vec![CALLER.create(0)];
+    for (to, reason, gas) in [
+        (TxKind::Call(Address::ZERO), ERR_ZERO_ADDRESS, 21_000),
+        (TxKind::Create, ERR_BLOCKED_ADDRESS, 53_000),
+    ] {
+        run.to = to;
+        let (result, balances) = run.exec();
+        let result = result.unwrap();
+        assert!(!result.status);
+        assert_eq!(result.output, revert_reason(reason));
+        assert!(result.logs.is_empty());
+        assert_eq!(result.tx_gas_used(), gas);
+        let fee = gas * GAS_PRICE as u64;
+        assert_eq!(balances, [BALANCE - fee, 0, 0, fee].map(U256::from));
+    }
 }
 
 #[test]
@@ -315,13 +341,58 @@ fn zero_sender_cannot_move_value() {
     run.caller = Address::ZERO;
     run.value = 123;
     let (result, balances) = run.exec();
-    assert_eq!(
-        result.unwrap_err().external_ref(),
-        Some(&ArcTxError::RejectedTransfer(ERR_ZERO_ADDRESS))
-    );
+    let result = result.unwrap();
+    assert!(!result.status);
+    assert_eq!(result.output, revert_reason(ERR_ZERO_ADDRESS));
     assert_eq!(balances[2], U256::ZERO);
     run.value = 0;
     assert!(run.exec().0.unwrap().status);
+}
+
+#[test]
+fn nested_transfer_checks_use_inspector_edits() {
+    struct Rewrite;
+
+    impl Inspector<ArcEvmTypes> for Rewrite {
+        fn call(
+            &mut self,
+            _: &mut Interpreter<'_, '_, ArcEvmTypes>,
+            message: &mut Message<ArcEvmTypes>,
+        ) -> Option<MessageResult<ArcEvmTypes>> {
+            if message.depth == 1 {
+                message.caller = OTHER;
+            }
+            None
+        }
+
+        fn create(
+            &mut self,
+            _: &mut Interpreter<'_, '_, ArcEvmTypes>,
+            message: &mut Message<ArcEvmTypes>,
+        ) -> Option<MessageResult<ArcEvmTypes>> {
+            message.caller = OTHER;
+            message.destination = OTHER.create(0);
+            None
+        }
+    }
+
+    let mut create = vec![op::PUSH1, 0, op::PUSH1, 0, op::PUSH1, 5, 0xf0];
+    return_call_result(&mut create);
+    for (code, blocked) in [(send(CALLER, 5), OTHER), (create, OTHER.create(0))] {
+        let mut run =
+            Run::new(CONTRACT).account(CONTRACT, 100, code).account(OTHER, 30, Vec::new());
+        run.blocklist = vec![blocked];
+        let (result, balances) = run.exec_with(Some(&mut Rewrite));
+        let result = result.unwrap();
+        assert!(result.status);
+        assert_eq!(call_result(&result.output), (false, revert_reason(ERR_BLOCKED_ADDRESS)));
+        assert!(result.logs.is_empty());
+        assert_eq!(balances[1..3], [U256::from(100), U256::from(30)]);
+        run.blocklist = vec![CONTRACT];
+        let (result, balances) = run.exec_with(Some(&mut Rewrite));
+        assert_eq!(result.unwrap().logs.len(), 1);
+        assert_eq!(balances[2], U256::from(25));
+    }
 }
 
 #[test]

@@ -1,9 +1,6 @@
-//! Arc transaction handling: the blocklist, undiscounted fees and the first frame's transfer rules.
+//! Arc transaction handling: the blocklist and undiscounted fees.
 
-use crate::{
-    ArcEvm, ArcEvmTypes, ArcHardfork, ArcSpecId, NATIVE_COIN_CONTROL_ADDRESS,
-    transfer::{self, ERR_BLOCKED_ADDRESS, ERR_ZERO_ADDRESS},
-};
+use crate::{ArcEvm, ArcEvmTypes, ArcHardfork, ArcSpecId, NATIVE_COIN_CONTROL_ADDRESS, transfer};
 use alloy_consensus::Transaction;
 use alloy_primitives::{Address, TxKind, U256};
 use evm2::{
@@ -20,9 +17,6 @@ pub enum ArcTxError {
     /// The sender, or the recipient of a value transfer, is blocklisted.
     #[error("Blocked address")]
     BlockedAddress,
-    /// The first frame moves value that arc-node would revert; evm2 offers no hook to revert it.
-    #[error("first frame transfer rejected: {0}")]
-    RejectedTransfer(&'static str),
     /// The fees would credit a beneficiary self-destructed in the transaction (Zero8).
     #[error("Cannot increase the balance of selfdestructed account")]
     SelfDestructedBeneficiary,
@@ -41,18 +35,15 @@ impl TxHandlerHooks<ArcEvmTypes> for ArcTxHandlerHooks {
     ) -> HandlerResult<()> {
         // arc-node warms `NativeCoinControl` for every transaction.
         host.load_account(&NATIVE_COIN_CONTROL_ADDRESS, false, false).map_err(handler_error)?;
-        let mut blocked = transfer::is_blocklisted(host, caller).map_err(handler_error)?;
+        let mut blocked = transfer::is_blocklisted(host, caller)?;
         if let TxKind::Call(to) = envelope.kind()
             && !blocked
             && !envelope.value().is_zero()
         {
-            blocked = transfer::is_blocklisted(host, to).map_err(handler_error)?;
+            blocked = transfer::is_blocklisted(host, to)?;
         }
         if blocked {
             return Err(HandlerError::external(ArcTxError::BlockedAddress));
-        }
-        if let Some(reason) = first_frame_rejection(host, envelope, caller)? {
-            return Err(HandlerError::external(ArcTxError::RejectedTransfer(reason)));
         }
         ethereum::charge_upfront(host, caller, upfront_fee)
     }
@@ -88,30 +79,6 @@ fn handler_error(error: HostError) -> HandlerError {
         HostError::Execution(error) => error.into(),
         HostError::Halt(stop) => HandlerError::Fatal(format!("unexpected halt: {stop:?}").into()),
     }
-}
-
-/// Returns why arc-node reverts the first frame's value transfer, past the sender checks.
-fn first_frame_rejection(
-    host: &mut ArcEvm<'_>,
-    envelope: &TxEnvelope,
-    caller: Address,
-) -> HandlerResult<Option<&'static str>> {
-    if envelope.value().is_zero() {
-        return Ok(None);
-    }
-    if caller.is_zero() {
-        return Ok(Some(ERR_ZERO_ADDRESS));
-    }
-    Ok(match envelope.kind() {
-        TxKind::Call(to) if to.is_zero() => Some(ERR_ZERO_ADDRESS),
-        TxKind::Call(_) => None,
-        TxKind::Create => {
-            let created = caller.create(envelope.nonce());
-            transfer::is_blocklisted(host, created)
-                .map_err(handler_error)?
-                .then_some(ERR_BLOCKED_ADDRESS)
-        }
-    })
 }
 
 /// Returns the Arc transaction registry: the Ethereum transaction types under Arc's rules.
