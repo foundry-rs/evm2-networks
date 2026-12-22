@@ -1306,7 +1306,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dec64a10a1f3012c9950a1759c99e09444a61087441a9b1ced0039c21365f859"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures 0.2.17",
  "proptest",
  "serde_core",
 ]
@@ -1783,8 +1783,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
+source = "git+https://github.com/alloy-rs/evm2?rev=1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f#1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -1820,8 +1819,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4435338995008484abe702c73c351e2b1510aa52426c958ae852cc881e9f3167"
+source = "git+https://github.com/alloy-rs/evm2?rev=1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f#1e2d593d36e2c1028e5ad673e11c6fc1afbc9e6f"
 dependencies = [
  "proc-macro2",
  "quote",
