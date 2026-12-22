@@ -4,7 +4,7 @@ use alloy_primitives::U256;
 use base_common_consensus::Predeploys;
 use base_common_genesis::BaseUpgrade;
 use base_common_l1_fees::L1FeeParams;
-use evm2::{DatabaseError, Evm};
+use evm2::{DatabaseError, Evm, evm::DynDatabase};
 
 use crate::{BaseEvmTypes, BaseSpecId};
 
@@ -144,9 +144,9 @@ impl L1BlockInfo {
         l2_block: U256,
         spec: BaseSpecId,
     ) -> Result<Self, DatabaseError> {
-        let state = evm.state_mut();
+        let db = evm.overlay_db_mut();
         Self::try_fetch_with(
-            |slot| state.read_committed_storage(&Predeploys::L1_BLOCK_INFO, &slot),
+            |slot| db.get_storage(&Predeploys::L1_BLOCK_INFO, &slot),
             l2_block,
             spec,
         )
