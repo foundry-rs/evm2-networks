@@ -475,13 +475,6 @@ fn scenarios() -> Vec<Scenario> {
             ..Default::default()
         },
         Scenario {
-            name: "isthmus empty envelope still refunds operator fee",
-            spec: RevmSpec::ISTHMUS,
-            enveloped: Some(Bytes::new()),
-            l1: fjord_l1(10_000_000, 50),
-            ..Default::default()
-        },
-        Scenario {
             name: "jovian operator fee, L1 info from storage",
             spec: RevmSpec::JOVIAN,
             kind: Kind::Eip1559 { max_fee: 10, priority: 3 },
@@ -607,4 +600,22 @@ fn scenarios_exercise_every_outcome() {
         assert!(matches!(observed.outcome, Outcome::Success { .. }), "{}", scenario.name);
         assert!(observed.accounts.contains(&(created, U256::from(3), 1)), "{}", scenario.name);
     }
+}
+
+/// Deliberate divergence: an empty envelope pays no operator fee, but op-revm still refunds the fee
+/// on the unused gas, crediting the caller with ETH it never paid. `op-evm2` refunds only what was
+/// charged.
+#[test]
+fn empty_envelope_does_not_refund_uncharged_operator_fee() {
+    let scenario = Scenario {
+        spec: RevmSpec::ISTHMUS,
+        enveloped: Some(Bytes::new()),
+        l1: fjord_l1(10_000_000, 50),
+        ..Default::default()
+    };
+    let mut expected = run_op_revm(&scenario);
+    let caller = expected.accounts.iter_mut().find(|(address, ..)| *address == CALLER).unwrap();
+    // 10_000_000 * (100_000 - 21_000) / 1e6 for the unused gas.
+    caller.1 -= U256::from(790_000);
+    assert_eq!(run_op_evm2(&scenario), expected);
 }

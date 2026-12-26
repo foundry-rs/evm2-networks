@@ -284,7 +284,8 @@ impl Transaction for OpTypedTx {
 /// Pairs the typed transaction with its EIP-2718 enveloped bytes (`enveloped_tx`), from which the
 /// L1 data fee and the operator fee are computed. Non-deposit transactions without enveloped bytes
 /// are rejected with [`OpTxError::MissingEnvelopedTx`](crate::OpTxError::MissingEnvelopedTx), like
-/// op-revm. Pass `Some(Bytes::new())` for simulations that should not pay an L1 data fee.
+/// op-revm. Pass `Some(Bytes::new())` for simulations that should pay neither the L1 data fee nor
+/// the operator fee.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpTxEnvelope {
     /// The typed transaction.
