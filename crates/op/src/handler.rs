@@ -128,7 +128,7 @@ impl TxHandlerHooks<OpEvmTypes> for OpHandlerHooks {
         let enveloped = enveloped_tx(envelope)?;
 
         let info = &mut host.ext_mut().l1_block_info;
-        let operator_fee_refund = info.operator_fee_refund(gas_limit, gas_used, spec);
+        let operator_fee_refund = info.operator_fee_refund(enveloped, gas_limit, gas_used, spec);
         let l1_cost = info.calculate_tx_l1_cost(enveloped, spec);
         let operator_fee_cost = if spec.is_enabled_in(OpSpecId::ISTHMUS) {
             info.operator_fee_charge(enveloped, U256::from(gas_used), spec)

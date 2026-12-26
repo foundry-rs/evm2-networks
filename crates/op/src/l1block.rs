@@ -169,12 +169,21 @@ impl L1BlockInfo {
     /// `gas_used` is the final transaction gas used (after refunds and the calldata floor, without
     /// the unused EIP-8037 reservoir), which is what op-revm derives from its `Gas` as
     /// `limit - (remaining + reservoir + refunded)`. Zero before Isthmus.
-    pub fn operator_fee_refund(&self, gas_limit: u64, gas_used: u64, spec_id: OpSpecId) -> U256 {
+    ///
+    /// Also zero for deposits and empty inputs, which [`Self::operator_fee_charge`] does not
+    /// charge. This differs from op-revm, which still credits the refund for empty inputs.
+    pub fn operator_fee_refund(
+        &self,
+        input: &[u8],
+        gas_limit: u64,
+        gas_used: u64,
+        spec_id: OpSpecId,
+    ) -> U256 {
         if !spec_id.is_enabled_in(OpSpecId::ISTHMUS) {
             return U256::ZERO;
         }
-        let charged = self.operator_fee_charge_inner(U256::from(gas_limit), spec_id);
-        let used = self.operator_fee_charge_inner(U256::from(gas_used), spec_id);
+        let charged = self.operator_fee_charge(input, U256::from(gas_limit), spec_id);
+        let used = self.operator_fee_charge(input, U256::from(gas_used), spec_id);
         charged.saturating_sub(used)
     }
 
@@ -473,7 +482,10 @@ mod tests {
             operator_fee_constant: Some(U256::from(5)),
             ..Default::default()
         };
-        assert_eq!(info.operator_fee_refund(50_000, 0, OpSpecId::ISTHMUS), U256::from(100));
-        assert_eq!(info.operator_fee_refund(50_000, 0, OpSpecId::HOLOCENE), U256::ZERO);
+        let input = [0x01u8];
+        assert_eq!(info.operator_fee_refund(&input, 50_000, 0, OpSpecId::ISTHMUS), U256::from(100));
+        assert_eq!(info.operator_fee_refund(&input, 50_000, 0, OpSpecId::HOLOCENE), U256::ZERO);
+        assert_eq!(info.operator_fee_refund(&[], 50_000, 0, OpSpecId::ISTHMUS), U256::ZERO);
+        assert_eq!(info.operator_fee_refund(&[0x7E], 50_000, 0, OpSpecId::ISTHMUS), U256::ZERO);
     }
 }

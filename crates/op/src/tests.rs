@@ -211,6 +211,26 @@ fn jovian_operator_fee_charge_and_refund() {
 }
 
 #[test]
+fn empty_envelope_gets_no_operator_fee_refund() {
+    // An empty envelope pays no operator fee upfront, so there is nothing to refund.
+    let l1 = L1BlockInfo {
+        operator_fee_scalar: Some(U256::from(10_000_000)),
+        operator_fee_constant: Some(U256::from(50)),
+        ..Default::default()
+    };
+    let tx = legacy(100_000, 0, TARGET, Some(Bytes::new()));
+
+    for spec in [OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
+        let mut evm = new_evm(spec, db_with_caller(1_000), block(1, 0), l1);
+        let result = transact(&mut evm, &tx).unwrap();
+        assert!(result.status, "{spec:?}");
+        assert_eq!(result.ext.operator_fee, U256::ZERO, "{spec:?}");
+        assert_eq!(balance(&mut evm, CALLER), U256::from(1_000), "{spec:?}");
+        assert_eq!(balance(&mut evm, OPERATOR_FEE_RECIPIENT), U256::ZERO, "{spec:?}");
+    }
+}
+
+#[test]
 fn operator_fee_is_not_charged_before_isthmus() {
     let l1 = L1BlockInfo {
         operator_fee_scalar: Some(U256::from(2)),
